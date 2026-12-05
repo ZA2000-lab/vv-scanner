@@ -601,6 +601,7 @@ function applyScan(d) {
   if (d.results && d.results.length) S.results = d.results;
   renderMarket(d.market);
   renderStatus(d.progress);
+  if (d.error) $("status").insertAdjacentHTML("afterbegin", '<div class="demo" style="margin-top:10px">' + esc(d.error) + '</div>');
   if (S.view === "scan") renderList();
   var busy = d.isRefreshing || (!d.results || !d.results.length);
   $("btn-refresh").classList.toggle("spin", !!d.isRefreshing);
@@ -717,7 +718,7 @@ function detailHTML(r) {
 
   h += '<div class="acts"><button class="btn p" data-log>Log in tracker</button><button class="btn s" data-copy="' + esc(orderText) + '">Copy order</button>' +
     '<button class="btn g" data-star="' + esc(r.ticker) + '" style="grid-column:1/-1">' + (w ? "Remove from watchlist" : "Add to watchlist") + '</button></div>';
-  h += '<p class="fine">Quotes from Yahoo Finance, delayed and scanned ' + esc((S.data && S.data.scannedAt) || "recently") + '. Win odds are model estimates from implied volatility, not a forecast. ' +
+  h += '<p class="fine">Option quotes from ' + (r.chainSource === "yahoo" ? "Yahoo Finance" : "CBOE") + ', delayed, scanned ' + esc((S.data && S.data.scannedAt) || "recently") + '. Win odds are model estimates from implied volatility, not a forecast. ' +
     (r.ivRankSource === "proxy" ? "IV rank is estimated against a year of realized volatility until 20 days of IV history build up. " : "") + 'Confirm the live chain at your broker before trading. Not financial advice.</p>';
   return h;
 }
@@ -770,7 +771,8 @@ function settingsHTML() {
     '<div><span>Passed liquidity screen</span><b>' + (st.passedLiquidity || "–").toLocaleString() + '</b></div>' +
     '<div><span>Option chains read</span><b>' + (st.scored || "–").toLocaleString() + '</b></div>' +
     '<div><span>Setups found</span><b>' + (st.withSetups || S.results.length) + '</b></div>' +
-    '<div><span>Scan time</span><b>' + (st.durationSec ? Math.round(st.durationSec / 60) + " min" : "–") + '</b></div></div>' +
+    '<div><span>Scan time</span><b>' + (st.durationSec ? Math.round(st.durationSec / 60) + " min" : "–") + '</b></div>' +
+    '<div><span>Option data from</span><b>' + ({ cboe: "CBOE (15-min delayed)", yahoo: "Yahoo Finance" }[d.chainSource] || "–") + '</b></div></div>' +
     (srcTxt ? '<p class="fine">Sources: ' + esc(srcTxt) + '</p>' : "") +
     '<p class="fine">Scans run automatically on weekdays at 9:50 AM, 12:30 PM and 3:10 PM ET while the server is awake. The refresh button starts one on demand.</p>' +
     '<div class="acts"><button class="btn s" data-signout>Sign out of this device</button><a class="btn g" href="tracker.html">Open tracker</a></div>';
