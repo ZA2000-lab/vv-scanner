@@ -32,7 +32,8 @@ app = Flask(__name__)
 CORS(app)
 
 try:
-    yf.set_tz_cache_location("/tmp/yf_tz_cache")
+    _tzdir = "/tmp/yf_tz_%d" % int(time.time())   # fresh dir per boot; yfinance errors on an existing one
+    yf.set_tz_cache_location(_tzdir)
 except Exception:
     pass
 
@@ -336,7 +337,7 @@ def fetch_earnings_map():
 def get_earn(stock, sym, today_d, emap):
     """Earliest upcoming earnings from yfinance calendar OR Nasdaq calendar (either can be stale)."""
     cands = []
-    if not META.get(sym, {}).get("etf"):
+    if not META.get(sym, {}).get("etf") and CHAIN_SOURCE["yahoo_ok"] is not False:
         try:
             cal = stock.calendar
             dates = []
@@ -454,6 +455,106 @@ def history_metrics(h, filters=True):
     }
 
 
+# -- Option chain sources ------------------------------------------------------
+# CBOE's free delayed-quote feed returns a ticker's whole chain in one request and
+# needs no session cookie. Yahoo's options endpoint needs a "crumb" that Yahoo
+# refuses (HTTP 429) to cloud servers when busy, and then returns empty lists.
+CBOE_URL = "https://cdn.cboe.com/api/global/delayed_quotes/options/%s.json"
+CBOE_HEADERS = {"User-Agent": NASDAQ_HEADERS["User-Agent"], "Accept": "application/json",
+                "Referer": "https://www.cboe.com/"}
+_OPT_RE = re.compile(r"^([A-Z.]+?)(\d{6})([CP])(\d{8})$")
+CHAIN_SOURCE = {"active": None, "cboe_ok": None, "yahoo_ok": None, "checked": None}
+_cboe_session = requests.Session()
+_cboe_session.headers.update(CBOE_HEADERS)
+
+
+class Chain:
+    """Uniform view over a ticker's option chain: .expirations, .side(exp, 'P'|'C')."""
+    def __init__(self, source, expirations, getter):
+        self.source, self.expirations, self._get = source, sorted(expirations), getter
+
+    def side(self, exp, kind="P"):
+        return self._get(exp, kind)
+
+
+def _cboe_chain(sym):
+    root = sym.replace("-", ".")
+    r = _cboe_session.get(CBOE_URL % root, timeout=20)
+    if r.status_code != 200:
+        return None
+    data = (r.json() or {}).get("data") or {}
+    want = root.replace(".", "")
+    rows = []
+    for o in data.get("options") or []:
+        m = _OPT_RE.match(str(o.get("option") or ""))
+        if not m or m.group(1).replace(".", "") != want:   # skips adjusted roots like AAPL1
+            continue
+        d = m.group(2)
+        iv = _f(o.get("iv"))
+        if iv > 5:          # defensively handle percent-style IV
+            iv /= 100.0
+        rows.append({"exp": "20%s-%s-%s" % (d[:2], d[2:4], d[4:]), "kind": m.group(3),
+                     "strike": int(m.group(4)) / 1000.0, "bid": _f(o.get("bid")), "ask": _f(o.get("ask")),
+                     "impliedVolatility": iv, "openInterest": _f(o.get("open_interest")),
+                     "volume": _f(o.get("volume")), "lastPrice": _f(o.get("last_trade_price"))})
+    if not rows:
+        return None
+    df = pd.DataFrame(rows)
+
+    def getter(exp, kind):
+        return df[(df["exp"] == exp) & (df["kind"] == kind)].drop(columns=["exp", "kind"]).reset_index(drop=True)
+    return Chain("cboe", df["exp"].unique().tolist(), getter)
+
+
+def _yahoo_chain(sym):
+    t = yf.Ticker(sym)
+    opts = _retry(lambda: t.options)
+    if not opts:
+        return None
+    cache = {}
+
+    def getter(exp, kind):
+        if exp not in cache:
+            cache[exp] = _retry(lambda: t.option_chain(exp))
+        c = cache[exp]
+        return c.puts if kind == "P" else c.calls
+    return Chain("yahoo", list(opts), getter)
+
+
+def get_chain(sym):
+    """CBOE first (unless it's known down), then Yahoo (unless it's known blocked)."""
+    order = ["cboe", "yahoo"]
+    if CHAIN_SOURCE["cboe_ok"] is False and CHAIN_SOURCE["yahoo_ok"]:
+        order = ["yahoo", "cboe"]
+    for src in order:
+        if src == "yahoo" and CHAIN_SOURCE["yahoo_ok"] is False and CHAIN_SOURCE["cboe_ok"]:
+            continue
+        try:
+            ch = _cboe_chain(sym) if src == "cboe" else _yahoo_chain(sym)
+            if ch and ch.expirations:
+                return ch
+        except Exception as e:
+            log.debug("%s chain %s: %s", src, sym, e)
+    return None
+
+
+def probe_chain_sources():
+    """Check both sources on SPY so a scan knows which one to lean on."""
+    def ok(fn):
+        try:
+            ch = fn("SPY")
+            return bool(ch and ch.expirations)
+        except Exception as e:
+            log.warning("probe: %s", e)
+            return False
+    CHAIN_SOURCE["cboe_ok"] = ok(_cboe_chain)
+    CHAIN_SOURCE["yahoo_ok"] = ok(_yahoo_chain)
+    CHAIN_SOURCE["active"] = "cboe" if CHAIN_SOURCE["cboe_ok"] else ("yahoo" if CHAIN_SOURCE["yahoo_ok"] else None)
+    CHAIN_SOURCE["checked"] = datetime.now(NY).strftime("%b %d %I:%M %p ET")
+    log.info("Chain sources: %s", CHAIN_SOURCE)
+    return CHAIN_SOURCE["active"] is not None
+
+
 # -- Yahoo option-chain gate ------------------------------------------------
 class _YahooGate:
     """Yahoo answers a rate-limited options request with an empty list, not an error.
@@ -499,15 +600,12 @@ _yahoo_gate = _YahooGate()
 
 
 def options_available(tries=5, wait=45):
-    """Pre-flight: can we read SPY's option expirations right now?"""
+    """Pre-flight: can any chain source read SPY right now?"""
     for i in range(tries):
-        try:
-            if yf.Ticker("SPY").options:
-                return True
-        except Exception:
-            pass
+        if probe_chain_sources():
+            return True
         if i < tries - 1:
-            log.warning("SPY options empty (try %d/%d); waiting %ds", i + 1, tries, wait)
+            log.warning("No option-chain source answering (try %d/%d); waiting %ds", i + 1, tries, wait)
             _cache["progress"]["phase"] = "waiting on Yahoo"
             time.sleep(wait)
     return False
@@ -588,16 +686,15 @@ def build_ladder(puts, price, T, atm_iv):
 def score_options(sym, m, emap, record_iv=True):
     stock = yf.Ticker(sym)
     today_d = date.today()
-    opts = _retry(lambda: stock.options)
-    if not opts:
+    chain = get_chain(sym)
+    if not chain:
         _yahoo_gate.empty()
         return None
     _yahoo_gate.ok()
-    exp, dte = _pick_expiration(opts, today_d)
+    exp, dte = _pick_expiration(chain.expirations, today_d)
     if not exp:
         return None
-    chain = _retry(lambda: stock.option_chain(exp))
-    puts = chain.puts
+    puts = chain.side(exp, "P")
     if puts is None or puts.empty:
         return None
     price = m["price"]
@@ -691,6 +788,7 @@ def score_options(sym, m, emap, record_iv=True):
         "profitTarget": round(primary["mid"] * 0.50 * 100, 2),
         "stopLoss": round(primary["mid"] * 2.0 * 100, 2),
         "ladder": picks,
+        "chainSource": chain.source,
         "flags": flags,
     }
 
@@ -744,8 +842,8 @@ def fetch_market():
 # -- Main scan ---------------------------------------------------------------
 def _blocked_abort(partial=None):
     """Yahoo is blocking option chains. Keep the last good results and retry later."""
-    msg = ("Yahoo is rate-limiting option chains right now. Showing the last good scan; "
-           "retrying automatically in %d minutes." % RETRY_MIN)
+    msg = ("Option-chain data (CBOE and Yahoo) isn't coming through right now. Showing the last "
+           "good scan; retrying automatically in %d minutes." % RETRY_MIN)
     if not _cache["results"] and partial:
         _cache["results"] = _sort(partial)
     _cache["error"] = msg
@@ -956,6 +1054,7 @@ def _scan_payload():
         "market": _cache["market"],
         "stats": _cache["stats"],
         "error": _cache["error"],
+        "chainSource": CHAIN_SOURCE.get("active"),
         "config": {"strongIvr": STRONG_IVR, "strongIvrv": STRONG_IVRV, "strongSpread": STRONG_SPREAD,
                    "targetDelta": TARGET_DELTA, "dteMin": DTE_MIN, "dteMax": DTE_MAX,
                    "scoringCap": SCORING_CAP, "minPrice": MIN_PRICE},
@@ -1061,6 +1160,13 @@ def api_debug():
                           "options": len(t.options or [])}
     except Exception as e:
         out["yf_test"] = str(e)[:200]
+    try:
+        c = _cboe_chain("AAPL")
+        out["cboe_test"] = {"expirations": len(c.expirations) if c else 0,
+                            "puts_first_exp": len(c.side(c.expirations[0], "P")) if c else 0}
+    except Exception as e:
+        out["cboe_test"] = str(e)[:200]
+    out["chain_source"] = CHAIN_SOURCE
     return jsonify(out)
 
 
@@ -1109,13 +1215,12 @@ def api_option_prices():
                 if v and float(v) > 0:
                     und = float(v)
                     break
-            opts = tk.options
-            if not opts:
+            ch = get_chain(sym)
+            if not ch:
                 continue
             target = datetime.strptime(ex, "%Y-%m-%d").date()
-            best = min(opts, key=lambda e: abs((datetime.strptime(e, "%Y-%m-%d").date() - target).days))
-            chain = tk.option_chain(best)
-            df = chain.calls if ot == "call" else chain.puts
+            best = min(ch.expirations, key=lambda e: abs((datetime.strptime(e, "%Y-%m-%d").date() - target).days))
+            df = ch.side(best, "C" if ot == "call" else "P")
             if df.empty:
                 continue
             df = df.copy()
