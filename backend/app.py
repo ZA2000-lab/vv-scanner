@@ -477,9 +477,33 @@ class Chain:
         return self._get(exp, kind)
 
 
+CBOE_MIN_GAP = _env_num("CBOE_MIN_GAP_SEC", 0.35)   # ~3 requests/sec across all workers
+_cboe_pace_lock = threading.Lock()
+_cboe_last = [0.0]
+CHAIN_STATUS = {}   # HTTP status -> count, for /api/debug and scan stats
+_chain_status_lock = threading.Lock()
+
+
+def _note_status(code):
+    with _chain_status_lock:
+        CHAIN_STATUS[str(code)] = CHAIN_STATUS.get(str(code), 0) + 1
+
+
+class ChainThrottled(Exception):
+    """The source refused us (rate limit / temporary block), as opposed to 'no options'."""
+
+
 def _cboe_chain(sym):
     root = sym.replace("-", ".")
+    with _cboe_pace_lock:                       # space requests out across threads
+        gap = CBOE_MIN_GAP - (time.time() - _cboe_last[0])
+        if gap > 0:
+            time.sleep(gap)
+        _cboe_last[0] = time.time()
     r = _cboe_session.get(CBOE_URL % root, timeout=20)
+    _note_status(r.status_code)
+    if r.status_code in (403, 429) or r.status_code >= 500:
+        raise ChainThrottled("cboe %d" % r.status_code)
     if r.status_code != 200:
         return None
     data = (r.json() or {}).get("data") or {}
@@ -526,6 +550,7 @@ def get_chain(sym):
     order = ["cboe", "yahoo"]
     if CHAIN_SOURCE["cboe_ok"] is False and CHAIN_SOURCE["yahoo_ok"]:
         order = ["yahoo", "cboe"]
+    throttled = False
     for src in order:
         if src == "yahoo" and CHAIN_SOURCE["yahoo_ok"] is False and CHAIN_SOURCE["cboe_ok"]:
             continue
@@ -533,8 +558,12 @@ def get_chain(sym):
             ch = _cboe_chain(sym) if src == "cboe" else _yahoo_chain(sym)
             if ch and ch.expirations:
                 return ch
+        except ChainThrottled:
+            throttled = True
         except Exception as e:
             log.debug("%s chain %s: %s", src, sym, e)
+    if throttled:
+        raise ChainThrottled(sym)
     return None
 
 
@@ -565,10 +594,11 @@ class _YahooGate:
         self.streak = 0
         self.blocked = False
         self.pauses = 0
+        self.pause_until = 0.0
 
     def reset(self):
         with self.lock:
-            self.streak, self.blocked, self.pauses = 0, False, 0
+            self.streak, self.blocked, self.pauses, self.pause_until = 0, False, 0, 0.0
 
     def ok(self):
         with self.lock:
@@ -579,20 +609,24 @@ class _YahooGate:
             self.streak += 1
 
     def wait_if_needed(self):
+        """All workers share one pause window, so N threads hitting the limit
+        together count as one pause, not N."""
         with self.lock:
             if self.blocked:
                 return False
-            if self.streak < 12:
-                return True
-            self.streak = 0
-            self.pauses += 1
-            if self.pauses > 4:
-                self.blocked = True
-                return False
-        log.warning("Option chains coming back empty; pausing 60s (pause %d)", self.pauses)
-        _cache["progress"]["phase"] = "scoring options"
-        _cache["progress"]["ticker"] = "Yahoo busy, pausing"
-        time.sleep(60)
+            now = time.time()
+            if now >= self.pause_until and self.streak >= 12:
+                self.streak = 0
+                self.pauses += 1
+                if self.pauses > 6:
+                    self.blocked = True
+                    return False
+                self.pause_until = now + 60
+                log.warning("Option data source refusing requests; all workers pausing 60s (pause %d)", self.pauses)
+            wait = self.pause_until - now
+        if wait > 0:
+            _cache["progress"]["ticker"] = "Data source busy, pausing"
+            time.sleep(wait)
         return not self.blocked
 
 
@@ -686,10 +720,13 @@ def build_ladder(puts, price, T, atm_iv):
 def score_options(sym, m, emap, record_iv=True):
     stock = yf.Ticker(sym)
     today_d = date.today()
-    chain = get_chain(sym)
-    if not chain:
+    try:
+        chain = get_chain(sym)
+    except ChainThrottled:
         _yahoo_gate.empty()
-        return None
+        raise
+    if not chain:
+        return None        # genuinely no listed options: not a sign of throttling
     _yahoo_gate.ok()
     exp, dte = _pick_expiration(chain.expirations, today_d)
     if not exp:
@@ -940,6 +977,8 @@ def _run_scan_inner():
     to_score = candidates[:SCORING_CAP]
     cal_done.wait(timeout=30)
 
+    with _chain_status_lock:
+        CHAIN_STATUS.clear()
     time.sleep(15)  # let Yahoo's limiter cool off after the bulk downloads
     _yahoo_gate.reset()
     if not options_available():
@@ -951,20 +990,28 @@ def _run_scan_inner():
     results, lock = [], threading.Lock()
     fails = {"n": 0}
 
-    def score_one(item):
+    retry = []
+
+    def score_one(item, count=True):
         sym, m = item
         r = None
         if not _yahoo_gate.wait_if_needed():
             with lock:
-                _cache["progress"]["done"] += 1
+                retry.append(item)
+                if count:
+                    _cache["progress"]["done"] += 1
             return
         try:
             r = score_options(sym, m, emap)
+        except ChainThrottled:
+            with lock:
+                retry.append(item)
         except Exception as e:
             fails["n"] += 1
             log.debug("options %s: %s", sym, e)
         with lock:
-            _cache["progress"]["done"] += 1
+            if count:
+                _cache["progress"]["done"] += 1
             _cache["progress"]["ticker"] = sym
             if r:
                 results.append(r)
@@ -974,6 +1021,19 @@ def _run_scan_inner():
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=SCORING_WORKERS) as pool:
         list(pool.map(score_one, to_score))
+
+    # Second pass: tickers skipped or refused while the source was throttling.
+    retried, before = len(retry), len(results)
+    if retry:
+        log.info("Retrying %d throttled/skipped tickers after a 90s rest", len(retry))
+        _cache["progress"]["phase"] = "retrying %d tickers" % len(retry)
+        _cache["progress"]["ticker"] = "Resting before retry"
+        time.sleep(90)
+        _yahoo_gate.reset()
+        pending, retry[:] = list(retry), []
+        for item in pending:                      # one at a time: gentlest on the source
+            score_one(item, count=False)
+            _cache["progress"]["ticker"] = item[0]
 
     final = _sort(results)
     if _yahoo_gate.blocked and len(final) < 25:
@@ -986,6 +1046,9 @@ def _run_scan_inner():
         "withSetups": len(final), "optionFailures": fails["n"],
         "strong": sum(1 for r in final if r["quality"] == "STRONG"),
         "durationSec": int(time.time() - t0),
+        "retried": retried, "recoveredOnRetry": len(results) - before,
+        "stillSkipped": len(retry), "chainSource": CHAIN_SOURCE.get("active"),
+        "chainHttp": dict(CHAIN_STATUS),
     }
     _save_json(CACHE_FILE, {"results": final, "ts": _cache["ts"], "market": _cache["market"],
                             "stats": _cache["stats"]})
@@ -1167,6 +1230,7 @@ def api_debug():
     except Exception as e:
         out["cboe_test"] = str(e)[:200]
     out["chain_source"] = CHAIN_SOURCE
+    out["chain_http"] = CHAIN_STATUS
     return jsonify(out)
 
 
