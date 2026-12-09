@@ -915,7 +915,7 @@ def _run_scan_inner():
     _cache["progress"] = {"done": 0, "total": len(universe), "phase": "bulk download",
                           "ticker": "", "found": 0, "start": t0, "downloaded": 0, "passed": 0}
 
-    emap = {}
+    emap = _cache.setdefault("emap", {})
     cal_done = threading.Event()
 
     def _cal():
@@ -1199,6 +1199,152 @@ def api_analyze():
     except Exception as e:
         log.warning("analyze %s: %s", sym, e)
         return jsonify({"error": "Lookup failed. Yahoo may be rate-limiting; try again in a minute."}), 502
+
+
+# -- Covered calls ------------------------------------------------------------
+CC_DTE_MIN, CC_DTE_MAX, CC_DTE_TARGET = 21, 52, 35
+
+
+def _cc_expirations(chain, today_d):
+    out = []
+    for e in chain.expirations:
+        try:
+            d = (datetime.strptime(e, "%Y-%m-%d").date() - today_d).days
+        except Exception:
+            continue
+        if 5 <= d <= 75:
+            out.append({"exp": e, "dte": d})
+    return out
+
+
+def covered_calls(sym, basis=None, shares=0, exp=None):
+    """Call-side analysis for shares already owned (e.g. after a put assignment)."""
+    h = _retry(lambda: yf.Ticker(sym).history(period="1y", interval="1d", auto_adjust=True))
+    if h is None or h.empty:
+        return {"error": "No price history for %s" % sym}, 404
+    m = history_metrics(h, filters=False)
+    if not m:
+        return {"error": "Not enough price history for %s" % sym}, 404
+    try:
+        chain = get_chain(sym)
+    except ChainThrottled:
+        return {"error": "The option data source is busy. Try again in a minute."}, 503
+    if not chain:
+        return {"error": "%s has no listed options" % sym}, 404
+    today_d = date.today()
+    exps = _cc_expirations(chain, today_d)
+    if not exps:
+        return {"error": "No %s call expirations in the next 75 days" % sym}, 404
+    pick = next((x for x in exps if x["exp"] == exp), None)
+    if not pick:
+        inwin = [x for x in exps if CC_DTE_MIN <= x["dte"] <= CC_DTE_MAX]
+        pick = min(inwin or exps, key=lambda x: abs(x["dte"] - CC_DTE_TARGET))
+    exp, dte = pick["exp"], pick["dte"]
+    calls = chain.side(exp, "C")
+    if calls is None or calls.empty:
+        return {"error": "No %s calls listed for %s" % (sym, exp)}, 404
+
+    price, T = m["price"], max(dte, 1) / 365.0
+    c = calls.copy()
+    c["_d"] = (c["strike"] - price).abs()
+    near = c[(c["bid"] > 0) & (c["impliedVolatility"].between(0.03, 4.0))].nsmallest(2, "_d")
+    atm_iv = _f(near["impliedVolatility"].mean()) if not near.empty else max(m["rv20"], 0.2)
+
+    rows = []
+    for _, row in c.iterrows():
+        K = _f(row.get("strike"))
+        bid, ask = _f(row.get("bid")), _f(row.get("ask"))
+        if K < price * 0.97 or bid <= 0 or ask < bid:
+            continue
+        iv = _f(row.get("impliedVolatility"))
+        if not (0.03 <= iv <= 4.0):
+            iv = atm_iv
+        st = iv * math.sqrt(T)
+        d1 = (math.log(price / K) + (RISK_FREE + 0.5 * iv * iv) * T) / st
+        delta = _ncdf(d1)
+        if delta < 0.04:
+            continue
+        mid = round((bid + ask) / 2, 2)
+        if mid < 0.05:
+            continue
+        r = {"strike": K, "delta": round(delta, 3), "iv": round(iv * 100, 1),
+             "bid": round(bid, 2), "ask": round(ask, 2), "mid": mid,
+             "spreadPct": round((ask - bid) / mid * 100, 1),
+             "oi": int(_f(row.get("openInterest"))), "volume": int(_f(row.get("volume"))),
+             "calledAway": round(prob_above(price, K, T, iv) or 0, 3),
+             "yieldPct": round(mid / price * 100, 2),
+             "upsidePct": round((K / price - 1) * 100, 1)}
+        r["yieldAnn"] = round(r["yieldPct"] * 365 / dte, 1)
+        if basis:
+            r["belowBasis"] = K < basis
+            r["ifCalledPct"] = round((K - basis + mid) / basis * 100, 2)
+            r["ifCalledUsd"] = round((K - basis + mid) * 100, 2)
+        rows.append(r)
+    if not rows:
+        return {"error": "No %s calls with live bids at or above today's price for %s" % (sym, exp)}, 404
+    rows.sort(key=lambda x: x["strike"])
+
+    ok = [r for r in rows if not basis or r["strike"] >= basis]
+    pool = ok or rows
+    suggested = min(pool, key=lambda x: abs(x["delta"] - 0.30))
+    picks = []
+    for tgt in (0.45, 0.40, 0.35, 0.30, 0.25, 0.20, 0.15, 0.10):
+        x = min(rows, key=lambda r: abs(r["delta"] - tgt))
+        if x not in picks and abs(x["delta"] - tgt) < 0.06:
+            picks.append(x)
+    if basis:
+        first_ok = next((r for r in rows if r["strike"] >= basis), None)
+        if first_ok and first_ok not in picks:
+            picks.append(first_ok)
+    if suggested not in picks:
+        picks.append(suggested)
+    picks.sort(key=lambda r: r["strike"])
+
+    stock = yf.Ticker(sym)
+    estr, edays = get_earn(stock, sym, today_d, _cache.get("emap") or {})
+    meta = META.get(sym, {})
+    note = None
+    if basis and not ok:
+        note = ("Every call with a live bid is below your $%.2f basis. Selling one locks in a loss "
+                "if the shares get called away. Consider waiting for a bounce, or a later expiration." % basis)
+    elif basis and suggested["strike"] >= basis and suggested["delta"] < 0.15:
+        note = "Strikes at or above your basis pay little right now; the suggestion is the closest one to 0.30 delta."
+    return {
+        "ticker": sym, "name": meta.get("name") or sym, "price": round(price, 2),
+        "chg1d": round(m["chg1d"], 2), "basis": basis, "shares": shares,
+        "contracts": int(shares // 100) if shares else None,
+        "expiration": exp, "dte": dte, "expirations": exps,
+        "atm_iv": round(atm_iv * 100, 1), "rv30": round(m["rv20"] * 100, 1),
+        "sma50": round(m["sma50"], 2), "trend": m["trend"], "spark": m["spark"],
+        "hi52": round(m["hi52"], 2),
+        "expectedMove": round(price * atm_iv * math.sqrt(T), 2),
+        "earningsDate": estr, "earningsDays": edays,
+        "earningsWithin": edays is not None and 0 <= edays <= dte,
+        "suggestedStrike": suggested["strike"], "ladder": picks, "note": note,
+        "chainSource": chain.source,
+    }, 200
+
+
+@app.route("/api/covered-calls")
+def api_covered_calls():
+    sym = (request.args.get("ticker") or "").strip().upper().replace(".", "-")
+    if not re.fullmatch(r"[A-Z]{1,5}(-[A-Z])?", sym):
+        return jsonify({"error": "Enter a valid ticker"}), 400
+    basis = _f(request.args.get("basis")) or None
+    shares = int(_f(request.args.get("shares")))
+    exp = request.args.get("exp") or None
+    key = (sym, basis, shares, exp)
+    hit = _analyze_cache.get(key)
+    if hit and time.time() - hit[0] < 600:
+        return jsonify(hit[1])
+    try:
+        body, code = covered_calls(sym, basis, shares, exp)
+    except Exception as e:
+        log.warning("covered calls %s: %s", sym, e)
+        return jsonify({"error": "Lookup failed. The data source may be busy; try again in a minute."}), 502
+    if code == 200:
+        _analyze_cache[key] = (time.time(), body)
+    return jsonify(body), code
 
 
 @app.route("/api/csp/status")
