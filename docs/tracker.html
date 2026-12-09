@@ -538,7 +538,7 @@ function renderDashboard(c) {
             <div class="holding-top">
               <div>
                 <div class="ticker-sym">${h.ticker}</div>
-                <div class="ticker-sub">${h.quantity} shares · avg $${h.avgCost.toFixed(2)}</div>
+                <div class="ticker-sub">${h.quantity} shares · avg $${h.avgCost.toFixed(2)}${h.quantity>=100?` · <a href="./#cc-${h.ticker}" style="color:var(--blue);text-decoration:none;font-weight:600">Find covered calls</a>`:""}</div>
               </div>
               <div style="text-align:right">
                 <div style="font-size:15px;font-weight:700;color:var(--bright)">${dollar(h.marketValue)}</div>
@@ -1440,10 +1440,11 @@ if (Object.keys(calcHoldings().holdings).length > 0) refreshPrices();
   if (!p) return;
   try { localStorage.removeItem("os_prefill"); } catch(e) {}
   if (!p.ts || Date.now() - p.ts > 10*60*1000) return;   // ignore stale handoffs
-  showForm("csp_open");
+  showForm(p.type === "opt_sell" ? "opt_sell" : "csp_open");
   Object.assign(activeForm, {
     ticker: p.ticker || "", strike: String(p.strike ?? ""), expiration: p.expiration || "",
-    premium: String(p.premium ?? ""), contracts: "1", notes: p.notes || ""
+    premium: String(p.premium ?? ""), contracts: String(p.contracts || 1), notes: p.notes || "",
+    optionType: p.optionType || activeForm.optionType
   });
   renderForm();
 })();

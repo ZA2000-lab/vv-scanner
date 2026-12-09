@@ -196,6 +196,24 @@ main{max-width:1240px;margin:0 auto;padding:14px 14px calc(92px + var(--safe-b))
 .choice button.on{background:var(--ink);border-color:var(--ink);color:#fff}
 
 /* lookup + playbook */
+.look .inp::placeholder{text-transform:none;font-weight:500;letter-spacing:0}
+.ccx{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+.ccx label span{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
+.hold-h{font-size:13px;font-weight:600;color:var(--muted);margin:16px 2px 8px}
+.holds{display:grid;gap:8px}
+.hold{display:flex;justify-content:space-between;align-items:center;gap:10px;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md);padding:11px 13px;text-align:left;width:100%}
+.hold:hover{border-color:#C9D3E1}
+.hold .t{font-weight:700;font-size:16px}
+.hold .s{font-size:12.5px;color:var(--muted)}
+.hold .go{font-size:13px;font-weight:600;color:var(--accent);white-space:nowrap}
+.hold.dim .go{color:var(--faint);font-weight:500}
+.exps{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;padding-bottom:2px}
+.exps::-webkit-scrollbar{display:none}
+.exps button{border:1px solid var(--line);background:var(--surface);border-radius:99px;padding:6px 11px;font-size:13px;white-space:nowrap;color:var(--muted)}
+.exps button.on{background:var(--ink);border-color:var(--ink);color:#fff;font-weight:600}
+.ladder tr.under td{color:var(--faint)}
+.ladder tr.under td:first-child:after{content:"below basis";display:block;font-size:10px;color:var(--warn);font-weight:600;line-height:1}
+.warnbox{background:var(--warn-soft);color:#7A4E0E;border-radius:var(--r-md);padding:11px 13px;font-size:13.5px;line-height:1.5;margin-top:12px}
 .look{display:flex;gap:8px;margin-top:4px}
 .look .inp{text-transform:uppercase;font-weight:600;letter-spacing:.02em}
 .recent{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
@@ -302,10 +320,19 @@ main{max-width:1240px;margin:0 auto;padding:14px 14px calc(92px + var(--safe-b))
   <!-- LOOKUP -->
   <section id="v-lookup" class="hide">
     <h2 class="h1">Look up any ticker</h2>
+    <div class="seg" id="look-mode" role="tablist" style="margin-bottom:10px">
+      <button role="tab" data-lmode="put" class="on">Sell puts</button>
+      <button role="tab" data-lmode="call">Covered calls</button>
+    </div>
     <form class="look" id="look-form" autocomplete="off">
       <input class="inp" id="look-q" placeholder="e.g. HOOD" maxlength="7" autocapitalize="characters" spellcheck="false" aria-label="Ticker">
       <button class="btn p" type="submit">Analyze</button>
     </form>
+    <div class="ccx hide" id="cc-extra">
+      <label><span>Cost basis per share</span><input class="inp" id="cc-basis" type="number" inputmode="decimal" step="0.01" placeholder="optional"></label>
+      <label><span>Shares owned</span><input class="inp" id="cc-shares" type="number" inputmode="numeric" placeholder="100"></label>
+    </div>
+    <div id="holdings"></div>
     <div class="recent" id="recent"></div>
     <div id="look-out"></div>
   </section>
@@ -785,14 +812,62 @@ function showConfirm(title, body, yes, fn) {
 }
 
 /* ---------- lookup ---------- */
+S.lmode = "put"; S.cc = null; S.ccIdx = null; S.ccReq = null;
+
 function renderRecent() {
   $("recent").innerHTML = recent.map(function (t) { return '<button data-look="' + esc(t) + '">' + esc(t) + '</button>'; }).join("");
 }
+
+/* Shares owned, read from the tracker's saved trades (same site, same browser). */
+function trackerHoldings() {
+  var txs = []; try { txs = JSON.parse(localStorage.getItem("pt_transactions") || "[]"); } catch (e) {}
+  var lots = {};
+  txs.slice().sort(function (a, b) { return new Date(a.date) - new Date(b.date); }).forEach(function (tx) {
+    var t = (tx.ticker || "").toUpperCase(); if (!t) return;
+    if (tx.type === "buy" || tx.type === "csp_assigned") {
+      (lots[t] = lots[t] || []).push({ qty: Number(tx.quantity) || 0, cost: Number(tx.price) || 0, assigned: tx.type === "csp_assigned" });
+    } else if (tx.type === "sell" && lots[t]) {
+      var rem = Number(tx.quantity) || 0;
+      while (rem > 0 && lots[t].length) { var l = lots[t][0], u = Math.min(rem, l.qty); l.qty -= u; rem -= u; if (!l.qty) lots[t].shift(); }
+    }
+  });
+  return Object.keys(lots).map(function (t) {
+    var q = 0, c = 0, a = false;
+    lots[t].forEach(function (l) { q += l.qty; c += l.qty * l.cost; a = a || l.assigned; });
+    return q > 0 ? { ticker: t, shares: q, basis: c / q, assigned: a } : null;
+  }).filter(Boolean).sort(function (x, y) { return (y.shares >= 100) - (x.shares >= 100) || y.shares * y.basis - x.shares * x.basis; });
+}
+function renderHoldings() {
+  var box = $("holdings");
+  if (S.lmode !== "call") { box.innerHTML = ""; return; }
+  var hs = trackerHoldings();
+  if (!hs.length) { box.innerHTML = '<p class="fine">Shares you log in the tracker (buys or assigned puts) show up here with their cost basis.</p>'; return; }
+  box.innerHTML = '<div class="hold-h">Your shares</div><div class="holds">' + hs.map(function (h) {
+    var ok = h.shares >= 100;
+    return '<button class="hold' + (ok ? "" : " dim") + '" data-hold="' + esc(h.ticker) + '" data-basis="' + h.basis.toFixed(2) + '" data-shares="' + h.shares + '">' +
+      '<span><span class="t">' + esc(h.ticker) + '</span> <span class="s">' + h.shares + ' sh @ ' + money(h.basis) + (h.assigned ? " · assigned" : "") + '</span></span>' +
+      '<span class="go">' + (ok ? "Find calls" : "Needs 100 sh") + '</span></button>';
+  }).join("") + '</div>';
+}
+function setLookMode(m) {
+  S.lmode = m;
+  Array.prototype.forEach.call(document.querySelectorAll("[data-lmode]"), function (b) { var on = b.getAttribute("data-lmode") === m; b.classList.toggle("on", on); b.setAttribute("aria-selected", on); });
+  $("cc-extra").classList.toggle("hide", m !== "call");
+  $("look-q").placeholder = m === "call" ? "Ticker you own, e.g. SOFI" : "e.g. HOOD";
+  $("look-out").innerHTML = "";
+  renderHoldings();
+}
+
 function lookup(t) {
   t = (t || "").trim().toUpperCase().replace(".", "-");
   if (!/^[A-Z]{1,5}(-[A-Z])?$/.test(t)) { $("look-out").innerHTML = '<div class="empty">Enter a ticker symbol like AAPL or BRK-B.</div>'; return; }
   $("look-q").value = t;
   recent = [t].concat(recent.filter(function (x) { return x !== t; })).slice(0, 8); LS.set("os_recent", recent); renderRecent();
+  if (S.lmode === "call") {
+    var h = trackerHoldings().filter(function (x) { return x.ticker === t; })[0];
+    if (h && !$("cc-basis").value) { $("cc-basis").value = h.basis.toFixed(2); $("cc-shares").value = h.shares; }
+    lookupCalls(t, null); return;
+  }
   var inScan = S.results.filter(function (r) { return r.ticker === t; })[0];
   if (inScan) { showLook(inScan, "From the latest scan."); return; }
   if (DEMO) { $("look-out").innerHTML = '<div class="empty">Lookups need the live server. Try a ticker from the demo list, like AMD.</div>'; return; }
@@ -805,6 +880,98 @@ function lookup(t) {
 }
 function showLook(r, note) {
   $("look-out").innerHTML = '<p class="meta" style="padding:12px 2px 6px">' + esc(note) + '</p><div class="grid" style="margin-top:0">' + cardHTML(r) + '</div>';
+}
+
+/* ---------- covered calls ---------- */
+function lookupCalls(t, exp) {
+  var basis = parseFloat($("cc-basis").value), shares = parseInt($("cc-shares").value, 10);
+  if (DEMO) { S.cc = demoCalls(t, basis, shares); S.ccIdx = null; renderCalls(); return; }
+  var q = "?ticker=" + encodeURIComponent(t) + (basis > 0 ? "&basis=" + basis : "") + (shares > 0 ? "&shares=" + shares : "") + (exp ? "&exp=" + exp : "");
+  S.ccReq = q;
+  $("look-out").innerHTML = '<div class="panel"><h3>Finding calls for ' + esc(t) + '…</h3><p>Reading the call chain. Usually takes 5–15 seconds.</p><div class="prog"><i style="width:60%"></i></div></div>';
+  getJSON(API + "/api/covered-calls" + q, null, 45000).then(function (j) {
+    if (S.ccReq !== q) return;
+    if (j.error) { $("look-out").innerHTML = '<div class="panel"><h3>No calls for ' + esc(t) + '</h3><p>' + esc(j.error) + '</p></div>'; return; }
+    S.cc = j; S.ccIdx = null; renderCalls();
+  }).catch(function () { $("look-out").innerHTML = '<div class="panel"><h3>Lookup timed out</h3><p>The server may be waking up or the data source is busy. Try again in a minute.</p></div>'; });
+}
+
+function ccLine(r, s) {
+  var em = r.expectedMove, pts = [r.price - em, r.price + em, s.strike].concat(r.basis ? [r.basis] : []);
+  var lo = Math.min.apply(null, pts), hi = Math.max.apply(null, pts), pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+  function x(v) { return Math.max(0, Math.min(100, (v - lo) / (hi - lo) * 100)); }
+  function lab(pos, cls, color, text) {
+    var al = pos < 18 ? "left:" + pos + "%" : pos > 82 ? "right:" + (100 - pos) + "%" : "left:" + pos + "%;transform:translateX(-50%)";
+    return '<span class="lab ' + cls + '" style="' + al + ';color:' + color + '">' + text + '</span>';
+  }
+  var st = x(s.strike), now = x(r.price), e1 = x(r.price - em), e2 = x(r.price + em);
+  var h = '<div class="pl"><div class="rail"></div><div class="loss" style="left:' + st + '%;width:' + (100 - st) + '%;background:var(--accent-soft);border-radius:0 3px 3px 0"></div>' +
+    '<div class="em" style="left:' + e1 + '%;width:' + (e2 - e1) + '%"></div>' +
+    '<div class="tick" style="left:' + now + '%;background:var(--accent)"></div><div class="tick" style="left:' + st + '%;background:var(--ink)"></div>';
+  if (r.basis) { var b = x(r.basis); h += '<div class="tick" style="left:' + b + '%;background:var(--warn)"></div>' + lab(b, Math.abs(b - now) < 22 ? "b" : "t", "var(--warn)", "Basis " + r.basis.toFixed(2)); }
+  h += lab(now, "t", "var(--accent)", "Now " + r.price.toFixed(2)) + lab(st, r.basis && Math.abs(x(r.basis) - st) < 22 && Math.abs(x(r.basis) - now) >= 22 ? "t" : "b", "var(--ink)", "Strike " + s.strike) + '</div>';
+  return h;
+}
+
+function renderCalls() {
+  var r = S.cc; if (!r) return;
+  var lad = r.ladder;
+  if (S.ccIdx == null || !lad[S.ccIdx]) { S.ccIdx = 0; lad.forEach(function (l, i) { if (l.strike === r.suggestedStrike) S.ccIdx = i; }); }
+  var s = lad[S.ccIdx], n = r.contracts || 1;
+  var y = new Date(r.expiration + "T12:00:00").getFullYear();
+  var order = "Sell to open " + n + " " + r.ticker + " " + fmtExp(r.expiration) + " " + y + " $" + s.strike + " call" + (n > 1 ? "s" : "") + ", limit " + money(s.mid);
+  var gain = r.basis ? (r.price - r.basis) / r.basis * 100 : null;
+
+  var h = '<div class="panel" style="margin-top:12px"><div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start"><div>' +
+    '<div class="tk" style="font-size:22px">' + esc(r.ticker) + '</div><div class="nm" style="max-width:none">' + esc(r.name) + ' · ' + money(r.price) + ' <span class="' + (r.chg1d >= 0 ? "up" : "dn") + '">' + sgn(r.chg1d || 0) + '</span></div></div>' +
+    (r.basis ? '<div class="ann" style="font-size:15px">' + (r.shares ? r.shares + " sh" : "") + '<small>@ ' + money(r.basis) + ' <span class="' + (gain >= 0 ? "up" : "dn") + '">' + (gain >= 0 ? "+" : "") + gain.toFixed(1) + '%</span></small></div>' : "") + '</div>';
+  if (r.basis && r.contracts === 0) h += '<div class="warnbox">You need 100 shares per call contract; you have ' + r.shares + '.</div>';
+  if (r.note) h += '<div class="warnbox">' + esc(r.note) + '</div>';
+  if (r.earningsWithin) h += '<div class="warnbox">Earnings on ' + esc(r.earningsDate) + ' land before this expiration. A big move up gets your shares called away; a big move down isn\'t cushioned much by the premium.</div>';
+  h += '<div class="sec"><h4>Expiration</h4><div class="exps">' + r.expirations.map(function (e) {
+    return '<button data-ccexp="' + e.exp + '" class="' + (e.exp === r.expiration ? "on" : "") + '">' + fmtExp(e.exp) + ' · ' + e.dte + 'd</button>';
+  }).join("") + '</div></div>';
+  h += ccLine(r, s);
+  h += '<div class="sec"><h4>Pick a strike</h4><table class="ladder"><thead><tr><th>Strike</th><th>Delta</th><th>Mid</th><th>Called away</th><th>Yearly</th>' + (r.basis ? '<th>If called</th>' : '') + '</tr></thead><tbody>' +
+    lad.map(function (l, i) {
+      return '<tr data-cc="' + i + '" class="' + (i === S.ccIdx ? "sel" : "") + (l.belowBasis ? " under" : "") + '"><td>$' + l.strike + '</td><td>' + l.delta.toFixed(2) + '</td><td>' + money(l.mid) + '</td><td>' + Math.round(l.calledAway * 100) + '%</td><td>' + pct(l.yieldAnn, 0) + '</td>' +
+        (r.basis ? '<td class="' + (l.ifCalledPct >= 0 ? "up" : "dn") + '">' + (l.ifCalledPct >= 0 ? "+" : "") + l.ifCalledPct.toFixed(1) + '%</td>' : "") + '</tr>';
+    }).join("") + '</tbody></table></div>';
+  h += '<div class="sec"><h4>Order ticket</h4><div class="ticket"><div class="order">Sell ' + n + ' ' + r.ticker + ' $' + s.strike + ' call' + (n > 1 ? "s" : "") + '</div>' +
+    '<div style="font-size:13px;color:var(--muted);margin-top:2px">' + fmtExp(r.expiration) + ' · ' + r.dte + ' days · limit ' + money(s.mid) + ' (bid ' + money(s.bid) + ' / ask ' + money(s.ask) + ', ' + s.spreadPct + '% wide)</div>' +
+    '<div class="kv"><div>Premium collected<b>' + money(s.mid * 100 * n, 0) + '</b></div><div>Yield on price<b>' + pct(s.yieldPct, 2) + ' · ' + pct(s.yieldAnn, 0) + '/yr</b></div>' +
+    '<div>Upside before cap<b>' + (s.upsidePct >= 0 ? "+" : "") + pct(s.upsidePct) + '</b></div><div>Odds of being called<b>' + Math.round(s.calledAway * 100) + '%</b></div>' +
+    (r.basis ? '<div>If called away<b class="' + (s.ifCalledUsd >= 0 ? "up" : "dn") + '">' + (s.ifCalledUsd >= 0 ? "+" : "−") + money(Math.abs(s.ifCalledUsd * n), 0) + ' (' + (s.ifCalledPct >= 0 ? "+" : "") + s.ifCalledPct.toFixed(1) + '%)</b></div>' +
+      '<div>Basis after premium<b>' + money(r.basis - s.mid) + '</b></div>' : '<div>Open interest<b>' + s.oi.toLocaleString() + '</b></div><div>Implied vol<b>' + pct(s.iv) + '</b></div>') +
+    '</div></div></div>';
+  h += '<div class="sec"><h4>Plan</h4><div class="rows">' +
+    '<div><span>Take profit at 50%</span><b>Buy back at ' + money(s.mid / 2) + '</b></div>' +
+    '<div><span>Stock runs past $' + s.strike + '</span><b>' + (r.basis && s.ifCalledPct < 0 ? "Called away at a loss; roll up and out to avoid it" : "Let it be called" + (r.basis ? " (" + (s.ifCalledPct >= 0 ? "+" : "") + s.ifCalledPct.toFixed(1) + "%)" : "") + ", or roll up and out") + '</b></div>' +
+    '<div><span>Stock drops</span><b>Keep the premium, sell the next call</b></div></div></div>';
+  h += '<div class="acts"><button class="btn p" data-cclog>Log in tracker</button><button class="btn s" data-copy="' + esc(order) + '">Copy order</button></div>';
+  h += '<p class="fine">Option quotes from ' + (r.chainSource === "yahoo" ? "Yahoo Finance" : "CBOE") + ', delayed. "Called away" is the model probability the stock finishes above the strike, from implied volatility. Calls can be assigned early, most often the day before an ex-dividend date. Confirm at your broker. Not financial advice.</p>';
+  $("look-out").innerHTML = h;
+}
+function logCall() {
+  var r = S.cc; if (!r) return; var s = r.ladder[S.ccIdx || 0];
+  LS.set("os_prefill", { type: "opt_sell", optionType: "call", ticker: r.ticker, strike: s.strike, expiration: r.expiration, premium: s.mid,
+    contracts: r.contracts || 1, notes: "Covered call from scanner: delta " + s.delta.toFixed(2) + ", " + Math.round(s.calledAway * 100) + "% called-away odds" + (r.basis ? ", basis $" + r.basis.toFixed(2) : ""), ts: Date.now() });
+  location.href = "tracker.html";
+}
+function demoCalls(t, basis, shares) {
+  var px = 27.9, iv = 0.62, dte = 38, exp = new Date(Date.now() + dte * 864e5).toISOString().slice(0, 10);
+  var lad = [28, 29, 30, 31, 32, 34].map(function (K, i) {
+    var mid = +(Math.max(0.12, 1.45 - i * 0.24)).toFixed(2), d = +(0.52 - i * 0.075).toFixed(3);
+    var o = { strike: K, delta: d, mid: mid, bid: +(mid * 0.96).toFixed(2), ask: +(mid * 1.04).toFixed(2), spreadPct: 7, oi: 900, iv: 62, calledAway: +(d * 0.92).toFixed(3),
+      yieldPct: +(mid / px * 100).toFixed(2), upsidePct: +((K / px - 1) * 100).toFixed(1) };
+    o.yieldAnn = +(o.yieldPct * 365 / dte).toFixed(1);
+    if (basis) { o.belowBasis = K < basis; o.ifCalledPct = +((K - basis + mid) / basis * 100).toFixed(2); o.ifCalledUsd = +((K - basis + mid) * 100).toFixed(2); }
+    return o;
+  });
+  var ok = lad.filter(function (l) { return !basis || l.strike >= basis; });
+  var sug = (ok.length ? ok : lad).reduce(function (a, b) { return Math.abs(b.delta - 0.3) < Math.abs(a.delta - 0.3) ? b : a; });
+  return { ticker: t || "SOFI", name: "SoFi Technologies", price: px, chg1d: 0.8, basis: basis > 0 ? basis : null, shares: shares || 0, contracts: shares ? Math.floor(shares / 100) : null,
+    expiration: exp, dte: dte, expirations: [{ exp: exp, dte: dte }], expectedMove: 3.1, suggestedStrike: sug.strike, ladder: lad, note: null, chainSource: "cboe" };
 }
 
 /* ---------- playbook ---------- */
@@ -836,7 +1003,7 @@ function setView(v) {
   ["scan", "lookup", "playbook"].forEach(function (k) { $("v-" + k).classList.toggle("hide", k !== v); });
   Array.prototype.forEach.call(document.querySelectorAll("[data-view]"), function (b) { b.classList.toggle("on", b.getAttribute("data-view") === v); });
   if (v === "playbook") renderPlaybook();
-  if (v === "lookup") { renderRecent(); setTimeout(function () { if (!$("look-q").value) $("look-q").focus(); }, 50); }
+  if (v === "lookup") { renderRecent(); renderHoldings(); setTimeout(function () { if (!$("look-q").value) $("look-q").focus(); }, 50); }
   if (v === "scan") renderList();
   window.scrollTo(0, 0);
 }
@@ -891,6 +1058,15 @@ document.addEventListener("click", function (e) {
     LS.set("os_prefs", prefs); renderList(); return;
   }
   if ((b = el.closest("[data-look]"))) { lookup(b.getAttribute("data-look")); return; }
+  if ((b = el.closest("[data-lmode]"))) { setLookMode(b.getAttribute("data-lmode")); return; }
+  if ((b = el.closest("[data-hold]"))) {
+    if (+b.getAttribute("data-shares") < 100) { toast("Covered calls need at least 100 shares."); return; }
+    $("cc-basis").value = b.getAttribute("data-basis"); $("cc-shares").value = b.getAttribute("data-shares");
+    $("look-q").value = b.getAttribute("data-hold"); lookup(b.getAttribute("data-hold")); return;
+  }
+  if ((b = el.closest("[data-ccexp]"))) { lookupCalls(S.cc.ticker, b.getAttribute("data-ccexp")); return; }
+  if ((b = el.closest("[data-cc]"))) { S.ccIdx = +b.getAttribute("data-cc"); renderCalls(); return; }
+  if (el.closest("[data-cclog]")) { logCall(); return; }
   if (el.closest("[data-signout]")) { try { sessionStorage.removeItem("os_auth"); localStorage.removeItem("os_auth_keep"); } catch (x) {} location.reload(); return; }
   if (el.closest("#btn-more")) { S.limit += 60; renderList(); return; }
   if (el.closest("#btn-retry")) { S.t0 = Date.now(); loadScan(); return; }
@@ -905,6 +1081,7 @@ document.addEventListener("keydown", function (e) {
 $("q").addEventListener("input", function () { S.q = this.value.trim(); S.limit = 60; renderList(); });
 $("sort").addEventListener("change", function () { prefs.sort = this.value; LS.set("os_prefs", prefs); renderList(); });
 $("look-form").addEventListener("submit", function (e) { e.preventDefault(); lookup($("look-q").value); });
+$("look-q").addEventListener("input", function () { if (S.lmode === "call") { $("cc-basis").value = ""; $("cc-shares").value = ""; } });
 document.addEventListener("visibilitychange", function () { if (!document.hidden && S.data && !DEMO) schedule(500); });
 
 /* ---------- demo data (only with #demo) ---------- */
@@ -960,6 +1137,8 @@ function demoData() {
   gate(function () {
     renderStatus({ phase: "idle" });
     loadScan();
+    var hm = /^#cc-([A-Za-z]{1,5}(?:-[A-Za-z])?)$/.exec(location.hash);
+    if (hm) { setView("lookup"); setLookMode("call"); lookup(hm[1]); }
     setInterval(function () { if (!S.data && S.failures) renderStatus(null, true); }, 1000);
   });
 })();
